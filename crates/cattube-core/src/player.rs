@@ -217,7 +217,9 @@ pub fn mpv_argv(
         "--fullscreen",
         "--force-window=immediate",
         "--idle=no",
-        "--keep-open=no",
+        // Let the watcher check the last frame before deciding how playback ended.
+        "--keep-open=yes",
+        "--loop-file=no",
         // CatTube keeps its own places; a system mpv.conf that saves and
         // restores them (volume too) would fight the start time and the
         // phone remote's volume.
@@ -370,6 +372,11 @@ pub fn position_clock(seconds: f64) -> String {
     }
 }
 
+/// Container durations can extend slightly past the last decodable frame.
+pub fn premature_eof(position: f64, duration: Option<f64>) -> bool {
+    duration.is_some_and(|d| d - position > (d * 0.1).min(2.0))
+}
+
 /// Written atomically by the player itself, including on pause, seek and exit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Checkpoint {
@@ -392,7 +399,7 @@ pub fn store_checkpoint(data: &Path, id: &str, point: Checkpoint) -> std::io::Re
             "{:.3} {:.3} {}\n",
             point.position,
             point.duration.unwrap_or(0.0),
-            u8::from(point.finished)
+            if point.finished { "1 verified" } else { "0" }
         ),
     )?;
     std::fs::rename(tmp, path)
@@ -411,13 +418,16 @@ pub fn checkpoint(data: &Path, id: &str) -> Option<Checkpoint> {
         "1" => true,
         _ => return None,
     };
+    let verified = fields.next() == Some("verified");
     if !position.is_finite() || position < 0.0 || !duration.is_finite() {
         return None;
     }
+    let duration = (duration > 0.0).then_some(duration);
     Some(Checkpoint {
         position,
-        duration: (duration > 0.0).then_some(duration),
-        finished,
+        duration,
+        // Older players marked truncated downloads finished at mpv's raw EOF.
+        finished: finished && (verified || !premature_eof(position, duration)),
     })
 }
 
@@ -465,6 +475,17 @@ pub fn load_positions(data: &Path) -> Vec<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eof_distinguishes_truncated_streams_from_the_last_frame() {
+        assert!(premature_eof(4.24, Some(14.0)));
+        assert!(premature_eof(3562.417, Some(7200.0)));
+        assert!(premature_eof(0.0, Some(1.0)));
+        assert!(!premature_eof(0.96, Some(1.0)));
+        assert!(!premature_eof(13.96, Some(14.0)));
+        assert!(!premature_eof(7200.0, Some(7200.0)));
+        assert!(!premature_eof(15.0, None));
+    }
 
     #[test]
     fn formats() {
@@ -612,6 +633,20 @@ mod tests {
         assert_eq!(parse_positions(&positions_text(&loaded)), loaded);
         std::fs::write(root.join("positions/WhWc3b3KhnY.pos"), "0.500 20.000 0\n").unwrap();
         assert_eq!(load_positions(&root), vec![("WhWc3b3KhnY".into(), 0.5)]);
+        std::fs::write(root.join("positions/WhWc3b3KhnY.pos"), "4.240 14.000 1\n").unwrap();
+        assert_eq!(load_positions(&root), vec![("WhWc3b3KhnY".into(), 4.24)]);
+        // A verified intentional skip to the end stays complete at its last frame.
+        store_checkpoint(
+            &root,
+            "WhWc3b3KhnY",
+            Checkpoint {
+                position: 4.24,
+                duration: Some(14.0),
+                finished: true,
+            },
+        )
+        .unwrap();
+        assert!(load_positions(&root).is_empty());
         std::fs::write(root.join("positions/WhWc3b3KhnY.pos"), "NaN 20 0\n").unwrap();
         assert!(checkpoint(&root, "WhWc3b3KhnY").is_none());
         std::fs::remove_dir_all(root).unwrap();

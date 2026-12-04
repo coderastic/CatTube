@@ -33,7 +33,6 @@ use jobs::Jobs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -85,7 +84,7 @@ struct App {
     toast: Option<(String, Instant)>,
     /// Bumped to stop waiting for a sign-in code.
     sign_in_wait: Arc<AtomicU64>,
-    player: Option<Child>,
+    player: Option<yt::PlayerProcess>,
     /// Counts the players started; only the newest one's end counts.
     player_seq: u64,
     /// The current video, retained while browsing and returning to playback.
@@ -471,10 +470,9 @@ impl App {
                     // The window is behind the TV's own screen now, where it
                     // draws nothing and so would never act on a close
                     // request: end here (the player goes with it).
-                    if let Some(mut p) = self.player.take() {
-                        yt::checkpoint_player(&self.data);
-                        let _ = p.kill();
-                        let _ = p.wait();
+                    if let Some(p) = self.player.take() {
+                        yt::checkpoint_player(&self.data, &p);
+                        p.stop();
                     }
                     std::process::exit(0);
                 }
@@ -615,10 +613,9 @@ impl App {
             return;
         }
         self.positions = player::load_positions(&self.data);
-        if let Some(mut old) = self.player.take() {
-            yt::checkpoint_player(&self.data);
-            let _ = old.kill();
-            let _ = old.wait();
+        if let Some(old) = self.player.take() {
+            yt::checkpoint_player(&self.data, &old);
+            old.stop();
         }
         let (r, g, b) = theme::accent_rgb();
         let start = if from_start {
@@ -645,7 +642,7 @@ impl App {
         }
         match yt::start_player(&o, &self.data) {
             Ok(child) => {
-                self.player = Some(child);
+                self.player = Some(child.clone());
                 self.player_seq += 1;
                 let seq = self.player_seq;
                 self.now_playing = None;
@@ -676,18 +673,24 @@ impl App {
                     })),
                 };
                 let (data, quit) = (self.data.clone(), self.quit_after_play);
-                yt::spawn_watcher(tile, s, move |ended| {
+                yt::spawn_watcher(child, tile, s, move |ended| {
                     // Where it stopped is saved right here: CatTube's window
                     // may be hidden (behind the TV's own screen), and a hidden
                     // window handles nothing until it shows again.
                     save_positions(&data, &ended.positions);
-                    // Opened to play this one video: done, close now.
+                    let show_error = ended.error.is_some();
+                    if !quit || show_error {
+                        let _ = tx.send(Msg::PlaybackDone(seq, ended));
+                        rctx.request_repaint();
+                    }
                     if quit {
+                        if show_error {
+                            // Give the viewer time to read the playback error.
+                            std::thread::sleep(Duration::from_secs(3));
+                        }
                         let _ = hand_back_screen();
                         std::process::exit(0);
                     }
-                    let _ = tx.send(Msg::PlaybackDone(seq, ended));
-                    rctx.request_repaint();
                 });
             }
             Err(e) => self.toast(ctx, &e),
@@ -824,8 +827,8 @@ impl App {
                 // stopped counts. Its end must not bring CatTube over the
                 // video playing now, or wait for that one to end.
                 let current = seq == self.player_seq;
-                if current && let Some(mut p) = self.player.take() {
-                    let _ = p.wait();
+                if current {
+                    self.player = None;
                     self.now_playing = None;
                     self.tube.now_playing = false;
                 }
@@ -841,6 +844,12 @@ impl App {
                 }
                 if !current {
                     return;
+                }
+                if let Some(message) = ended.error {
+                    self.toast(ctx, message);
+                    if self.quit_after_play {
+                        return;
+                    }
                 }
                 if self.quit_after_play {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1094,10 +1103,9 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.sign_in_wait.fetch_add(1, Ordering::SeqCst);
-        if let Some(mut p) = self.player.take() {
-            yt::checkpoint_player(&self.data);
-            let _ = p.kill();
-            let _ = p.wait();
+        if let Some(p) = self.player.take() {
+            yt::checkpoint_player(&self.data, &p);
+            p.stop();
         }
     }
 }

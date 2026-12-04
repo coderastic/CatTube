@@ -52,7 +52,6 @@ local saved_at = -10
 local function checkpoint(force, finished)
     if opts.position_dir == "" then return end
     local at = mp.get_time()
-    if not force and at - saved_at < 2 then return end
     local path = mp.get_property("path", "")
     local id = path:match("[?&]v=([%w_-]+)") or path:match("youtu%.be/([%w_-]+)") or current_video
     if #id ~= 11 or id:find("[^%w_-]") then return end
@@ -66,11 +65,12 @@ local function checkpoint(force, finished)
     elseif finished then
         last_point.finished = true
     end
+    if not force and at - saved_at < 2 then return end
     local point = last_point
     local target = opts.position_dir .. "/" .. point.id .. ".pos"
     local f = io.open(target .. ".tmp", "w")
     if not f then return end
-    local ok = f:write(string.format("%.3f %.3f %d\n", point.pos, point.dur, point.finished and 1 or 0))
+    local ok = f:write(string.format("%.3f %.3f %s\n", point.pos, point.dur, point.finished and "1 verified" or "0"))
     f:close()
     if ok then os.rename(target .. ".tmp", target); saved_at = at end
 end
@@ -1607,13 +1607,16 @@ mp.register_event("start-file", function() loading(true) end)
 mp.register_event("playback-restart", function()
     if not mp.get_property_bool("paused-for-cache", false) then loading(false) end
 end)
-mp.register_event("end-file", function(event)
-    checkpoint(true, event and event.reason == "eof")
+mp.register_event("end-file", function()
+    checkpoint(true, false)
     loading(false)
 end)
 mp.register_event("shutdown", function() checkpoint(true, false) end)
 mp.observe_property("eof-reached", "bool", function(_, eof)
-    if eof and mp.get_property("loop-file", "no") ~= "inf" then checkpoint(true, true) end
+    if eof then checkpoint(true, false) end
+end)
+mp.register_script_message("cattube-finished", function(id)
+    if id == current_video then checkpoint(true, true) end
 end)
 mp.register_event("seek", function()
     if last_point then last_point.finished = false end

@@ -380,6 +380,8 @@ pub struct IpcConn {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     messages: Vec<Vec<String>>,
+    file_loaded: bool,
+    load_failed: bool,
     eof: bool,
 }
 
@@ -397,6 +399,8 @@ impl IpcConn {
             reader: BufReader::new(stream),
             writer,
             messages: Vec::new(),
+            file_loaded: false,
+            load_failed: false,
             eof: false,
         })
     }
@@ -424,8 +428,17 @@ impl IpcConn {
     }
 
     fn keep_event(&mut self, line: &str) {
-        if let Some(v) = parse_json(line.trim())
-            && v.get("event").and_then(Json::as_str) == Some("client-message")
+        let Some(v) = parse_json(line.trim()) else {
+            return;
+        };
+        let event = v.get("event").and_then(Json::as_str);
+        if event == Some("file-loaded") {
+            self.file_loaded = true;
+        } else if event == Some("end-file")
+            && v.get("reason").and_then(Json::as_str) == Some("error")
+        {
+            self.load_failed = true;
+        } else if event == Some("client-message")
             && let Some(args) = v.get("args").and_then(Json::as_arr)
         {
             self.messages.push(
@@ -466,6 +479,38 @@ impl IpcConn {
             }
         }
         Err(Error::msg("player did not answer"))
+    }
+
+    /// A loadfile reply only acknowledges the request. Wait for the replacement
+    /// to load before reading its position or its EOF state.
+    /// Returns false when the viewer closes the player during loading.
+    pub fn replace_file(&mut self, url: &str, options: &str) -> Result<bool> {
+        self.file_loaded = false;
+        self.load_failed = false;
+        self.command(&[
+            Arg::Str("loadfile"),
+            Arg::Str(url),
+            Arg::Str("replace"),
+            Arg::Num(-1.0),
+            Arg::Str(options),
+        ])?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.file_loaded && !self.load_failed && !self.eof {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Some(line) = self.line(left) {
+                self.keep_event(&line);
+            }
+        }
+        if self.eof && !self.load_failed {
+            return Ok(false);
+        }
+        if !self.file_loaded {
+            return Err(Error::msg("replacement video did not load"));
+        }
+        Ok(true)
     }
 
     /// Wait while idle, then return an input burst without delaying its action.
@@ -645,6 +690,38 @@ mod tests {
             vec![vec!["cattube-hide".to_string()]]
         );
         assert!(at.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn replacement_waits_for_loaded_media_and_keeps_input() {
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        let mut conn = IpcConn::from_stream(a).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut request = String::new();
+            BufReader::new(peer.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let cmd = parse_json(request.trim()).unwrap();
+            assert_eq!(
+                cmd.get("command").unwrap().as_arr().unwrap()[4].as_str(),
+                Some("start=0")
+            );
+            let id = cmd.get("request_id").unwrap().as_f64().unwrap();
+            writeln!(peer, r#"{{"event":"end-file","reason":"stop"}}"#).unwrap();
+            writeln!(peer, r#"{{"error":"success","request_id":{id}}}"#).unwrap();
+            writeln!(
+                peer,
+                r#"{{"event":"client-message","args":["cattube-hide"]}}"#
+            )
+            .unwrap();
+            writeln!(peer, r#"{{"event":"file-loaded"}}"#).unwrap();
+        });
+        assert!(conn.replace_file("a", "start=0").unwrap());
+        assert_eq!(
+            conn.messages(Duration::from_millis(5)),
+            vec![vec!["cattube-hide"]]
+        );
+        server.join().unwrap();
     }
 
     #[test]

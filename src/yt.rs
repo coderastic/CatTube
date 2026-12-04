@@ -870,8 +870,8 @@ fn stale(p: &Path) -> bool {
 // ---------------------------------------------------------------- player
 
 /// Capture the actual player before replacing or closing it, not its last poll.
-pub fn checkpoint_player(data: &Path) {
-    let Ok(mut conn) = mpv::IpcConn::connect(&player::player_socket()) else {
+pub fn checkpoint_player(data: &Path, child: &PlayerProcess) {
+    let Some(mut conn) = child.connect() else {
         return;
     };
     let budget = Duration::from_millis(80);
@@ -916,8 +916,50 @@ pub fn checkpoint_player(data: &Path) {
     }
 }
 
+/// The app and its watcher may both need to stop the same mpv process.
+#[derive(Clone)]
+pub struct PlayerProcess(std::sync::Arc<Mutex<std::process::Child>>);
+
+impl PlayerProcess {
+    fn child(&self) -> std::sync::MutexGuard<'_, std::process::Child> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn id(&self) -> u32 {
+        self.child().id()
+    }
+
+    pub fn connect(&self) -> Option<mpv::IpcConn> {
+        let mut conn = mpv::IpcConn::connect(&player::player_socket()).ok()?;
+        let pid = conn
+            .command_with_timeout(
+                &[Arg::Str("get_property"), Arg::Str("pid")],
+                Duration::from_millis(80),
+            )
+            .ok()?;
+        (pid.as_f64() == Some(f64::from(self.id()))).then_some(conn)
+    }
+
+    pub fn stop(&self) {
+        let mut child = self.child();
+        if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+    }
+
+    /// Allow normal mpv shutdown to finish writing its checkpoint, then
+    /// reap this child even when it never created a usable IPC socket.
+    fn finish(&self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while matches!(self.child().try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.stop();
+    }
+}
+
 /// Start mpv for a video (its own process group, stdin closed).
-pub fn start_player(o: &PlayOptions, data: &Path) -> Result<std::process::Child, String> {
+pub fn start_player(o: &PlayOptions, data: &Path) -> Result<PlayerProcess, String> {
     std::fs::create_dir_all(data.join("positions"))
         .map_err(|e| format!("Could not save playback positions ({e})"))?;
     let find = |n: &str| cattube_core::process::find_executable(n);
@@ -936,6 +978,7 @@ pub fn start_player(o: &PlayOptions, data: &Path) -> Result<std::process::Child,
         // In CatTube's own process group: a TV shell that closes CatTube
         // (signalling the group) closes the player with it.
         .spawn()
+        .map(|child| PlayerProcess(std::sync::Arc::new(Mutex::new(child))))
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "mpv is not installed".to_string(),
             _ => format!("Could not start the player ({e})"),
@@ -982,6 +1025,8 @@ pub struct Ended {
     /// (video, position, duration) for every video that played.
     pub positions: Vec<(String, f64, Option<f64>)>,
     pub speed: Option<f64>,
+    pub finished: bool,
+    pub error: Option<&'static str>,
 }
 
 fn osd(conn: &mut mpv::IpcConn, text: &str) {
@@ -1204,7 +1249,7 @@ fn send_related(
     }
 }
 
-fn episode_controls(conn: &mut mpv::IpcConn, previous: bool, next: bool, waiting: bool) {
+fn episode_controls(conn: &mut mpv::IpcConn, previous: bool, next: bool) {
     let _ = conn.command(&[
         Arg::Str("script-message-to"),
         Arg::Str("cattube_osd"),
@@ -1212,11 +1257,32 @@ fn episode_controls(conn: &mut mpv::IpcConn, previous: bool, next: bool, waiting
         Arg::Str(if previous { "yes" } else { "no" }),
         Arg::Str(if next { "yes" } else { "no" }),
     ]);
+}
+
+fn resume(conn: &mut mpv::IpcConn) {
     let _ = conn.command(&[
         Arg::Str("set_property"),
-        Arg::Str("keep-open"),
-        Arg::Str(if next || waiting { "yes" } else { "no" }),
+        Arg::Str("pause"),
+        Arg::Bool(false),
     ]);
+}
+
+fn replace_video(conn: &mut mpv::IpcConn, tile: &yt::Tile, start: f64, ended: &mut Ended) -> bool {
+    let title: String = tile
+        .title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let opts = format!(
+        "start={start:.3},force-media-title={}",
+        mpv::option_value(&title)
+    );
+    conn.replace_file(&tile.watch_url(), &opts)
+        .unwrap_or_else(|_| {
+            ended.error = Some("Could not load the video. Your place is saved.");
+            false
+        })
 }
 
 struct CardThumbnail((String, u32, u32));
@@ -1256,24 +1322,37 @@ fn fetch_card_thumbnail(
 /// viewer picked, quality changes from the control bar, and what plays
 /// next (an "Up next" card counting down, a loop, or nothing). Runs on
 /// its own thread; `done` is called when the player has gone.
-pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Send + 'static) {
+pub fn spawn_watcher(
+    child: PlayerProcess,
+    first: yt::Tile,
+    s: Session,
+    done: impl FnOnce(Ended) + Send + 'static,
+) {
     let _ = std::thread::Builder::new()
         .name("cattube-player".into())
         .spawn(move || {
-            let socket = player::player_socket();
             let mut ended = Ended::default();
             let started = Instant::now();
             let mut conn = loop {
-                if let Ok(mut c) = mpv::IpcConn::connect(&socket)
+                if let Some(mut c) = child.connect()
                     && c.get_f64("time-pos").is_some()
                 {
                     break c;
                 }
-                if started.elapsed() > Duration::from_secs(60) {
+                if let Ok(Some(status)) = child.child().try_wait() {
+                    if !status.success() {
+                        ended.error = Some("The player could not start the video.");
+                    }
                     done(ended);
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                if started.elapsed() > Duration::from_secs(60) {
+                    ended.error = Some("The player took too long to start the video.");
+                    child.stop();
+                    done(ended);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
             };
             let mut queue = s.queue.clone();
             let mut history: Vec<yt::Tile> = Vec::new();
@@ -1317,21 +1396,7 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                         let _ = next_tx.send(next);
                     });
                 }
-                episode_controls(
-                    &mut conn,
-                    !history.is_empty(),
-                    next_id.is_some(),
-                    next_pending,
-                );
-                let _ = conn.command(&[
-                    Arg::Str("set_property"),
-                    Arg::Str("loop-file"),
-                    Arg::Str(if s.autoplay == crate::prefs::Autoplay::Loop {
-                        "inf"
-                    } else {
-                        "no"
-                    }),
-                ]);
+                episode_controls(&mut conn, !history.is_empty(), next_id.is_some());
                 // Live chat: offered on the bar when this is a stream with one.
                 let chat_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let chat_token: std::sync::Arc<Mutex<Option<String>>> = Default::default();
@@ -1389,6 +1454,8 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                 ]);
                 let mut skipped: Vec<f64> = Vec::new();
                 let mut last = (0.0f64, None::<f64>);
+                let mut retried = false;
+                let mut interruption_shown = false;
                 let mut card_until: Option<Instant> = None;
                 // A skip that runs to the end (end cards, outros) ends the
                 // video here: seeking past the real end can leave mpv
@@ -1406,7 +1473,7 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                         thumb_job = next_id
                             .as_ref()
                             .map(|n| fetch_card_thumbnail(s.cache.clone(), n.id.clone(), width));
-                        episode_controls(&mut conn, !history.is_empty(), next_id.is_some(), false);
+                        episode_controls(&mut conn, !history.is_empty(), next_id.is_some());
                     }
                     if let Ok(found) = segments_rx.try_recv() {
                         segments = found;
@@ -1442,7 +1509,7 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                     let pos = conn.get_f64("time-pos");
                     let dur = conn.get_f64("duration").filter(|d| *d > 0.0);
                     if let Some(p) = pos {
-                        last = (p, dur);
+                        last = (p, dur.or(last.1));
                     }
                     if let Some(sp) = conn.get_f64("speed") {
                         ended.speed = Some(sp);
@@ -1511,14 +1578,13 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                             Arg::Str("ytdl-format"),
                             Arg::Str(&fmt),
                         ]);
-                        let opts = format!("start={:.3}", last.0);
-                        let _ = conn.command(&[
-                            Arg::Str("loadfile"),
-                            Arg::Str(&cur.watch_url()),
-                            Arg::Str("replace"),
-                            Arg::Num(-1.0),
-                            Arg::Str(&opts),
-                        ]);
+                        if !replace_video(&mut conn, &cur, last.0, &mut ended) {
+                            let _ = conn.command(&[Arg::Str("quit")]);
+                            ended.positions.push((cur.id.clone(), last.0, last.1));
+                            stop_chat();
+                            break 'videos;
+                        }
+                        interruption_shown = false;
                         osd(
                             &mut conn,
                             &format!("Quality: {}", player::resolution_label(h)),
@@ -1608,7 +1674,47 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                         _ => None,
                     }
                     .or(picked);
-                    let eof = conn.get_bool("eof-reached").unwrap_or(false) || skipped_to_end;
+                    let at_eof = conn.get_bool("eof-reached").unwrap_or(false);
+                    let interrupted =
+                        at_eof && !skipped_to_end && player::premature_eof(last.0, last.1);
+                    if interrupted && jump.is_none() {
+                        if !retried {
+                            retried = true;
+                            // Resolve the original watch URL again to get fresh streams.
+                            if !replace_video(&mut conn, &cur, last.0, &mut ended) {
+                                let _ = conn.command(&[Arg::Str("quit")]);
+                                ended.positions.push((cur.id.clone(), last.0, last.1));
+                                stop_chat();
+                                break 'videos;
+                            }
+                            resume(&mut conn);
+                            continue;
+                        }
+                        if !interruption_shown {
+                            osd(&mut conn, "Stream interrupted. Your place is saved.");
+                            interruption_shown = true;
+                        }
+                    }
+                    let eof = skipped_to_end || (at_eof && !interrupted);
+                    if !eof && card_until.take().is_some() {
+                        card(&mut conn, &["hide"]);
+                    }
+                    if eof && jump.is_none() && s.autoplay == crate::prefs::Autoplay::Loop {
+                        skipped.clear();
+                        skipped_to_end = false;
+                        let _ =
+                            conn.command(&[Arg::Str("seek"), Arg::Num(0.0), Arg::Str("absolute")]);
+                        resume(&mut conn);
+                        continue;
+                    }
+                    if eof && !next_pending && card_until.is_none() {
+                        let _ = conn.command(&[
+                            Arg::Str("script-message-to"),
+                            Arg::Str("cattube_osd"),
+                            Arg::Str("cattube-finished"),
+                            Arg::Str(&cur.id),
+                        ]);
+                    }
                     // The end: "Up next" counts down five seconds.
                     if eof && !next_pending && card_until.is_none() && jump.is_none() {
                         match &next_id {
@@ -1624,6 +1730,7 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                                 card_until = Some(Instant::now() + Duration::from_secs(5));
                             }
                             None => {
+                                ended.finished = true;
                                 let _ = conn.command(&[Arg::Str("quit")]);
                             }
                         }
@@ -1649,48 +1756,26 @@ pub fn spawn_watcher(first: yt::Tile, s: Session, done: impl FnOnce(Ended) + Sen
                         ended.positions.push((cur.id.clone(), last.0, last.1));
                         stop_chat();
                         let backwards = want("cattube-episode").as_deref() == Some("prev");
-                        if !backwards {
+                        if backwards {
+                            queue.insert(0, cur.clone());
+                        } else {
                             history.push(cur.clone());
                             if queue.first().is_some_and(|q| q.id == n.id) {
                                 queue.remove(0);
                             }
                         }
-                        let title: String = n
-                            .title
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(120)
-                            .collect();
-                        let opts = format!("force-media-title={}", mpv::option_value(&title));
-                        let _ = conn.command(&[
-                            Arg::Str("loadfile"),
-                            Arg::Str(&n.watch_url()),
-                            Arg::Str("replace"),
-                            Arg::Num(-1.0),
-                            Arg::Str(&opts),
-                        ]);
-                        // The end left it paused on the last frame (for the card).
-                        let _ = conn.command(&[
-                            Arg::Str("set_property"),
-                            Arg::Str("pause"),
-                            Arg::Str("no"),
-                        ]);
-                        cur = n;
-                        // Wait for it to load before watching it.
-                        let t0 = Instant::now();
-                        while conn.get_f64("time-pos").is_none()
-                            && t0.elapsed() < Duration::from_secs(45)
-                        {
-                            if conn.closed() {
-                                break 'videos;
-                            }
-                            std::thread::sleep(Duration::from_millis(300));
+                        if !replace_video(&mut conn, &n, 0.0, &mut ended) {
+                            let _ = conn.command(&[Arg::Str("quit")]);
+                            break 'videos;
                         }
+                        resume(&mut conn);
+                        cur = n;
                         continue 'videos;
                     }
                 }
             }
             related_requests.begin();
+            child.finish();
             done(ended);
         });
 }

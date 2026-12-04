@@ -314,7 +314,7 @@ fn listen(url: String, round: u64, tx: Sender<Event>) -> Option<Child> {
 struct Player {
     seq: u64,
     video: String,
-    child: Child,
+    child: yt::PlayerProcess,
     conn: Option<IpcConn>,
     started: Instant,
     /// The phone's volume was given to this player.
@@ -436,7 +436,7 @@ impl Remote {
     fn conn(&mut self) -> Option<&mut IpcConn> {
         let p = self.player.as_mut()?;
         if p.conn.as_ref().is_none_or(|c| c.closed()) {
-            p.conn = IpcConn::connect(&player::player_socket()).ok();
+            p.conn = p.child.connect();
         }
         p.conn.as_mut()
     }
@@ -522,13 +522,12 @@ impl Remote {
 
     fn close_player(&mut self) {
         if let Some(mut p) = self.player.take() {
-            yt::checkpoint_player(&player::data_home());
+            yt::checkpoint_player(&self.data, &p.child);
             if let Some(c) = p.conn.as_mut() {
                 let _ = c.command(&[Arg::Str("quit")]);
             }
             std::thread::sleep(Duration::from_millis(300));
-            let _ = p.child.kill();
-            let _ = p.child.wait();
+            p.child.stop();
         }
     }
 
@@ -602,7 +601,7 @@ impl Remote {
             ..ytc::Tile::default()
         };
         let tx = self.tx.clone();
-        yt::spawn_watcher(tile, s, move |ended| {
+        yt::spawn_watcher(child.clone(), tile, s, move |ended| {
             let _ = tx.send(Event::Ended(seq, ended));
         });
         self.player = Some(Player {
@@ -637,10 +636,12 @@ impl Remote {
         let mut positions = std::fs::read_to_string(data.join("positions.conf"))
             .map(|t| player::parse_positions(&t))
             .unwrap_or_default();
-        let mut finished = false;
+        let finished = ended.finished;
+        if let Some(message) = ended.error {
+            log(message);
+        }
         for (id, pos, dur) in &ended.positions {
             player::remember(&mut positions, id, *pos, *dur);
-            finished = dur.is_some_and(|d| *pos >= d - 5.0);
         }
         let _ = std::fs::write(
             data.join("positions.conf"),
@@ -649,10 +650,7 @@ impl Remote {
         if self.player.as_ref().is_none_or(|p| p.seq != seq) {
             return; // an older player that was replaced
         }
-        if let Some(mut p) = self.player.take() {
-            yt::checkpoint_player(&player::data_home());
-            let _ = p.child.wait();
-        }
+        self.player = None;
         if finished && self.queue.has_next() {
             self.queue.index += 1;
             return self.play(0.0);
