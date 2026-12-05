@@ -1011,6 +1011,8 @@ pub struct Session {
     pub hdr: bool,
     /// For live chat ("US").
     pub region: String,
+    /// Where the first video was asked to start (seconds).
+    pub start: f64,
     /// Videos after this one (a playlist or a row), in order.
     pub queue: Vec<yt::Tile>,
     /// Back in the player hid the video (`hide_on_back`): told the title
@@ -1285,6 +1287,13 @@ fn replace_video(conn: &mut mpv::IpcConn, tile: &yt::Tile, start: f64, ended: &m
         })
 }
 
+/// The Up next card's picture frame on the 1920×1080 canvas (`TW` in the script).
+const CARD_THUMB_W: f64 = 256.0;
+
+/// How long playback may wait for data with nothing arriving before the
+/// video is loaded again from the same place.
+const STALL: Duration = Duration::from_secs(30);
+
 struct CardThumbnail((String, u32, u32));
 impl Drop for CardThumbnail {
     fn drop(&mut self) {
@@ -1306,7 +1315,7 @@ fn fetch_card_thumbnail(
                 &cache,
                 &id,
                 width,
-                512.0,
+                CARD_THUMB_W,
                 &format!("cattube-next-{}-{serial}.bgra", std::process::id()),
             )
             .map(CardThumbnail)
@@ -1333,11 +1342,29 @@ pub fn spawn_watcher(
         .spawn(move || {
             let mut ended = Ended::default();
             let started = Instant::now();
+            let mut reloaded = false;
             let mut conn = loop {
-                if let Some(mut c) = child.connect()
-                    && c.get_f64("time-pos").is_some()
-                {
-                    break c;
+                if let Some(mut c) = child.connect() {
+                    if c.get_f64("time-pos").is_some() {
+                        break c;
+                    }
+                    // The first open failed (an expired or refused stream) and
+                    // the player waits: resolve the same video again, once,
+                    // from the same place. Closing it meanwhile cancels.
+                    if c.get_bool("idle-active") == Some(true) {
+                        if !reloaded {
+                            reloaded = true;
+                            if replace_video(&mut c, &first, s.start, &mut ended) {
+                                continue;
+                            }
+                        } else {
+                            ended.error = Some("Could not load the video. Your place is saved.");
+                        }
+                        let _ = c.command(&[Arg::Str("quit")]);
+                        child.finish();
+                        done(ended);
+                        return;
+                    }
                 }
                 if let Ok(Some(status)) = child.child().try_wait() {
                     if !status.success() {
@@ -1454,7 +1481,10 @@ pub fn spawn_watcher(
                 ]);
                 let mut skipped: Vec<f64> = Vec::new();
                 let mut last = (0.0f64, None::<f64>);
-                let mut retried = false;
+                // Where this video was last reloaded after a cut-out or a stall.
+                let mut reloaded_at: Option<f64> = None;
+                // Waiting for data since, at (position, cached up to).
+                let mut stall: Option<(Instant, (f64, f64))> = None;
                 let mut interruption_shown = false;
                 let mut card_until: Option<Instant> = None;
                 // A skip that runs to the end (end cards, outros) ends the
@@ -1510,7 +1540,32 @@ pub fn spawn_watcher(
                     let dur = conn.get_f64("duration").filter(|d| *d > 0.0);
                     if let Some(p) = pos {
                         last = (p, dur.or(last.1));
+                    } else if conn.get_bool("idle-active") == Some(true) {
+                        // Nothing is loaded any more: close as before.
+                        let _ = conn.command(&[Arg::Str("quit")]);
+                        ended.positions.push((cur.id.clone(), last.0, last.1));
+                        stop_chat();
+                        break 'videos;
                     }
+                    // Waiting for data that does not come, while the viewer
+                    // has not paused: neither the position nor the cache moves.
+                    let waiting = !is_live
+                        && cur.kind != yt::Kind::Live
+                        && conn.get_bool("paused-for-cache") == Some(true)
+                        && conn.get_bool("pause") == Some(false);
+                    if waiting {
+                        let cached = conn.get_f64("demuxer-cache-time").unwrap_or(-1.0);
+                        let mark = (last.0, cached);
+                        let moved = stall.is_none_or(|(_, seen)| {
+                            (seen.0 - mark.0).abs() >= 0.01 || (seen.1 - mark.1).abs() >= 0.01
+                        });
+                        if moved {
+                            stall = Some((Instant::now(), mark));
+                        }
+                    } else {
+                        stall = None;
+                    }
+                    let stalled = stall.is_some_and(|(since, _)| since.elapsed() >= STALL);
                     if let Some(sp) = conn.get_f64("speed") {
                         ended.speed = Some(sp);
                     }
@@ -1585,6 +1640,7 @@ pub fn spawn_watcher(
                             break 'videos;
                         }
                         interruption_shown = false;
+                        stall = None;
                         osd(
                             &mut conn,
                             &format!("Quality: {}", player::resolution_label(h)),
@@ -1643,6 +1699,7 @@ pub fn spawn_watcher(
                             codec: s.codec,
                             hdr: s.hdr,
                             region: s.region.clone(),
+                            start: 0.0,
                             queue: Vec::new(),
                             on_hide: None,
                             on_video: None,
@@ -1677,9 +1734,11 @@ pub fn spawn_watcher(
                     let at_eof = conn.get_bool("eof-reached").unwrap_or(false);
                     let interrupted =
                         at_eof && !skipped_to_end && player::premature_eof(last.0, last.1);
-                    if interrupted && jump.is_none() {
-                        if !retried {
-                            retried = true;
+                    if (interrupted || stalled) && jump.is_none() {
+                        if player::may_recover(last.0, reloaded_at) {
+                            reloaded_at = Some(last.0);
+                            stall = None;
+                            interruption_shown = false;
                             // Resolve the original watch URL again to get fresh streams.
                             if !replace_video(&mut conn, &cur, last.0, &mut ended) {
                                 let _ = conn.command(&[Arg::Str("quit")]);
@@ -1689,6 +1748,13 @@ pub fn spawn_watcher(
                             }
                             resume(&mut conn);
                             continue;
+                        }
+                        if stalled {
+                            ended.error = Some("Stream interrupted. Your place is saved.");
+                            let _ = conn.command(&[Arg::Str("quit")]);
+                            ended.positions.push((cur.id.clone(), last.0, last.1));
+                            stop_chat();
+                            break 'videos;
                         }
                         if !interruption_shown {
                             osd(&mut conn, "Stream interrupted. Your place is saved.");

@@ -216,7 +216,9 @@ pub fn mpv_argv(
         "mpv",
         "--fullscreen",
         "--force-window=immediate",
-        "--idle=no",
+        // A video that fails to open leaves the player waiting, so the
+        // watcher can load it again; the watcher closes it when done.
+        "--idle=yes",
         // Let the watcher check the last frame before deciding how playback ended.
         "--keep-open=yes",
         "--loop-file=no",
@@ -377,6 +379,14 @@ pub fn premature_eof(position: f64, duration: Option<f64>) -> bool {
     duration.is_some_and(|d| d - position > (d * 0.1).min(2.0))
 }
 
+/// Playback must get this far past the last reload before a cut-out or a
+/// stall is reloaded again, so one bad spot is not reloaded over and over.
+pub const RECOVERY_PROGRESS: f64 = 30.0;
+
+pub fn may_recover(position: f64, last_reload: Option<f64>) -> bool {
+    last_reload.is_none_or(|at| position >= at + RECOVERY_PROGRESS)
+}
+
 /// Written atomically by the player itself, including on pause, seek and exit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Checkpoint {
@@ -488,6 +498,17 @@ mod tests {
     }
 
     #[test]
+    fn reloads_again_only_after_playback_moved_on() {
+        assert!(may_recover(3562.4, None));
+        // The reload stopped at the same spot: no loop.
+        assert!(!may_recover(3562.4, Some(3562.4)));
+        assert!(!may_recover(3580.0, Some(3562.4)));
+        // Half a minute played since: a new cut-out gets a new reload.
+        assert!(may_recover(3592.4, Some(3562.4)));
+        assert!(may_recover(14676.0 + RECOVERY_PROGRESS, Some(14676.0)));
+    }
+
+    #[test]
     fn formats() {
         assert_eq!(
             format_string(1080, Codec::Avc, false),
@@ -548,6 +569,8 @@ mod tests {
             .contains(&"--start=0.500".to_string())
         );
         assert!(v.contains(&"--resume-playback=no".to_string()));
+        // A failed open waits for the watcher's reload instead of closing.
+        assert!(v.contains(&"--idle=yes".to_string()));
         assert!(v.contains(&"--speed=1.5".to_string()));
         assert!(v.contains(&"--force-media-title=Spring".to_string()));
         assert!(v.contains(&"--script-opts=ytdl_hook-ytdl_path=/d/yt-dlp,ytdl_hook-try_ytdl_first=yes,cattube_osd-accent=7c6cf0,cattube_osd-position_dir=/d/positions".to_string()));

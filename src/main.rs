@@ -662,6 +662,7 @@ impl App {
                     codec: self.prefs.codec,
                     hdr: self.prefs.hdr,
                     region: self.prefs.region.clone(),
+                    start,
                     queue,
                     on_video: Some(Box::new(move |tile| {
                         let _ = vtx.send(Msg::PlayerChanged(seq, tile));

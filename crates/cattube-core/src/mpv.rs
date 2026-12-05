@@ -724,6 +724,46 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A reload of the same watch URL from the bookmark either fails (the
+    /// player stays, idle) or is cancelled (the viewer closed the player).
+    #[test]
+    fn replacement_tells_a_failed_load_from_a_closed_player() {
+        let url = "https://www.youtube.com/watch?v=WhWc3b3KhnY";
+        for cancelled in [false, true] {
+            let (a, mut peer) = UnixStream::pair().unwrap();
+            let mut conn = IpcConn::from_stream(a).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut request = String::new();
+                BufReader::new(peer.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
+                let cmd = parse_json(request.trim()).unwrap();
+                let args = cmd.get("command").unwrap().as_arr().unwrap();
+                assert_eq!(args[1].as_str(), Some(url));
+                assert_eq!(args[4].as_str(), Some("start=14675.800"));
+                let id = cmd.get("request_id").unwrap().as_f64().unwrap();
+                writeln!(peer, r#"{{"error":"success","request_id":{id}}}"#).unwrap();
+                if cancelled {
+                    drop(peer);
+                    None
+                } else {
+                    writeln!(peer, r#"{{"event":"end-file","reason":"error"}}"#).unwrap();
+                    Some(peer)
+                }
+            });
+            let result = conn.replace_file(url, "start=14675.800");
+            let peer = server.join().unwrap();
+            if cancelled {
+                assert!(!result.unwrap());
+                assert!(conn.closed());
+            } else {
+                assert!(result.is_err());
+                assert!(!conn.closed());
+            }
+            drop(peer);
+        }
+    }
+
     #[test]
     fn short_command_deadline_does_not_wait_for_the_default_timeout() {
         let (a, _peer) = UnixStream::pair().unwrap();

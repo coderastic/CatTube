@@ -591,6 +591,7 @@ impl Remote {
             codec: p.codec,
             hdr: p.hdr,
             region: p.region.clone(),
+            start,
             queue: Vec::new(),
             on_hide: None,
             on_video: None,
