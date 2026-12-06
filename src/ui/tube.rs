@@ -169,13 +169,123 @@ pub fn draw(c: &C, v: &View) {
         Some(Screen::TvCode { code }) => draw_tv_code(c, v, code),
         Some(Screen::Settings { index, groups }) => draw_settings(c, v, *index, *groups),
     }
-    if matches!(
-        v.tube.screen(),
-        Some(Screen::Browse | Screen::Page { .. } | Screen::Search { .. }) | None
-    ) && let Some(tile) = v.now_playing
+    if let Some(tile) = v.now_playing
+        && resume(v.tube.screen(), v.tube.section) == Some(Resume::Strip)
     {
         now_playing_bar(c, tile, v.tube.now_playing);
     }
+}
+
+/// How a screen offers the video playing behind: one way back per screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    /// Home: a card between the top bar and the rows.
+    Card,
+    /// Other lists: the strip pinned under them.
+    Strip,
+}
+
+/// The way back to the video on `screen` (`None`: Browse), if any.
+fn resume(screen: Option<&Screen>, section: Section) -> Option<Resume> {
+    match screen {
+        Some(Screen::Browse) | None if section == Section::Home => Some(Resume::Card),
+        Some(Screen::Browse | Screen::Page { .. } | Screen::Search { .. }) | None => {
+            Some(Resume::Strip)
+        }
+        _ => None,
+    }
+}
+
+/// The Browse screen shows Home's card (and so no strip, no hero).
+fn home_card(v: &View) -> bool {
+    v.now_playing.is_some() && resume(None, v.tube.section) == Some(Resume::Card)
+}
+
+/// The card's text column: the title gets a hard width so a long hint
+/// (Arabic) never runs into it.
+const CARD_TITLE_W: f32 = 600.0;
+
+/// Home's way back to the video: its picture, title and channel in a glass
+/// card between the top bar and the rows (the same focus as the strip).
+fn continue_card(c: &C, v: &View, tile: &Tile, focused: bool) {
+    let k = ease(c, "continue-card", motion::CONTROL);
+    let t = focus_t(c, "now-playing-focus", focused);
+    let y = 100.0 + 14.0 * (1.0 - k);
+    let rect = c.r(64.0, y, 1152.0, 168.0);
+    c.glass(rect, RADIUS);
+    widgets::focus_pill(c, rect, RADIUS, t);
+    // The cards' accent ring, without their lift: a panel this wide
+    // growing looks wrong, the ring is what reads on a TV.
+    if t > 0.01 {
+        let a = theme::accent();
+        c.outline(
+            rect.expand(c.len(4.0)),
+            RADIUS + 4.0,
+            3.0,
+            Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (255.0 * t) as u8),
+        );
+    }
+    let thumb = c.r(80.0, y + 16.0, 240.0, 135.0);
+    match v.pics.get(c, &tile.thumb) {
+        Some(tex) => {
+            let k = c.appear(("tube-pic", &tile.thumb), 0.3);
+            c.image_rounded_uv(
+                thumb,
+                12.0,
+                tex,
+                crop_16_9(v.pics.size(&tile.thumb)),
+                Color32::from_white_alpha((255.0 * k) as u8),
+            );
+        }
+        None => {
+            c.fill(thumb, 12.0, theme::glass());
+            icons::draw(c, "play", 200.0, y + 83.5, 26.0, theme::text3());
+        }
+    }
+    let x = 344.0;
+    c.text(
+        x,
+        y + 34.0,
+        Align2::LEFT_CENTER,
+        tr("Continue playing"),
+        13.0,
+        widgets::mix(theme::text2(), theme::text(), t),
+        Weight::Medium,
+    );
+    let (l1, l2) = two_lines(c, &tile.title, CARD_TITLE_W, 24.0);
+    let lines = if l2.is_empty() { 1.0 } else { 2.0 };
+    for (i, line) in [l1, l2].iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+        c.text(
+            x,
+            y + 52.0 + 30.0 * i as f32,
+            Align2::LEFT_TOP,
+            line,
+            24.0,
+            theme::text(),
+            Weight::Semibold,
+        );
+    }
+    if !tile.byline.is_empty() {
+        c.text(
+            x,
+            y + 52.0 + 30.0 * lines + 8.0,
+            Align2::LEFT_TOP,
+            &c.fit(&tile.byline, CARD_TITLE_W, 15.0, Weight::Regular),
+            15.0,
+            theme::text3(),
+            Weight::Regular,
+        );
+    }
+    c.text(
+        1200.0,
+        y + 84.0,
+        Align2::RIGHT_CENTER,
+        tr("Return to video"),
+        16.0,
+        theme::text(),
+        Weight::Semibold,
+    );
+    c.hit(rect, Target::NowPlaying);
 }
 
 /// Kept below the feed so playback never competes with a video card.
@@ -219,13 +329,18 @@ fn now_playing_bar(c: &C, tile: &Tile, focused: bool) {
     c.hit(rect, Target::NowPlaying);
 }
 
-/// The screen under the video menu.
+/// The screen under the video menu (Home's card is drawn by `draw_browse`,
+/// unfocused: the menu has focus).
 fn draw_under(c: &C, v: &View) {
     let below = v.tube.stack.len().saturating_sub(2);
-    match v.tube.stack.get(below) {
+    let under = v.tube.stack.get(below);
+    let drawn = match under {
         Some(Screen::Page {
             page, row, cols, ..
-        }) => draw_page(c, v, page, *row, cols),
+        }) => {
+            draw_page(c, v, page, *row, cols);
+            under
+        }
         Some(Screen::Search {
             osk,
             suggestions,
@@ -235,20 +350,28 @@ fn draw_under(c: &C, v: &View) {
             row,
             cols,
             ..
-        }) => draw_search(
-            c,
-            v,
-            osk,
-            suggestions,
-            *suggestion,
-            results,
-            *in_results,
-            *row,
-            cols,
-        ),
-        _ => draw_browse(c, v),
-    }
-    if let Some(tile) = v.now_playing {
+        }) => {
+            draw_search(
+                c,
+                v,
+                osk,
+                suggestions,
+                *suggestion,
+                results,
+                *in_results,
+                *row,
+                cols,
+            );
+            under
+        }
+        _ => {
+            draw_browse(c, v);
+            None
+        }
+    };
+    if let Some(tile) = v.now_playing
+        && resume(drawn, v.tube.section) == Some(Resume::Strip)
+    {
         now_playing_bar(c, tile, false);
     }
     c.fill(c.screen, 0.0, theme::rgba(theme::BLACK, 120));
@@ -695,7 +818,8 @@ fn hero(c: &C, t: &Tile, x: f32, y: f32, w: f32) {
 }
 
 /// Rows of cards (a tab, a channel, search results). The focused row
-/// sits at `top`; rows above scroll away.
+/// sits at `top`; rows above scroll away. `strip`: the Now playing strip
+/// is pinned under them.
 #[allow(clippy::too_many_arguments)]
 fn rows(
     c: &C,
@@ -705,17 +829,14 @@ fn rows(
     top: f32,
     id: &str,
     hit: bool,
+    strip: bool,
 ) {
     let row_now = focus.map_or(0, |(r, _)| r);
     let scroll = c.anim((id, "rows"), row_now as f32 * ROW_H);
     // Just above the focused row's title: the row above leaves no text
     // peeking out under the header.
     let clip_top = top - 8.0;
-    let bottom = if v.now_playing.is_some() {
-        608.0
-    } else {
-        720.0
-    };
+    let bottom = if strip { 608.0 } else { 720.0 };
     let list = c.clipped(0.0, clip_top, 1280.0, bottom - clip_top);
     for (ri, sh) in p.shelves.iter().enumerate() {
         let y = top + ri as f32 * ROW_H - scroll;
@@ -800,6 +921,15 @@ fn draw_browse(c: &C, v: &View) {
     };
     backdrop(c, v, focused.as_ref());
     header(c, v, t.header.then_some(t.header_index));
+    // Home's way back to the video, in the hero's place. Focused only when
+    // Browse is on top (under the video menu it is dimmed, the menu has
+    // focus). Outside the content layer: it stays put as the feed loads.
+    let card = home_card(v);
+    if card && let Some(tile) = v.now_playing {
+        let on_top = matches!(t.screen(), Some(Screen::Browse) | None);
+        continue_card(c, v, tile, t.now_playing && on_top);
+    }
+    let strip = v.now_playing.is_some() && !card;
     let section = t.section;
     let layer = content(
         c,
@@ -819,11 +949,11 @@ fn draw_browse(c: &C, v: &View) {
     match t.current() {
         Some(Scan::Done(p)) if p.first().is_some_and(|p| !p.shelves.is_empty()) => {
             let p = &p[0];
-            if let Some(f) = &focused {
+            if let Some(f) = focused.as_ref().filter(|_| !card) {
                 hero(c, f, 64.0, 112.0, 760.0);
             }
             let focus = Some((t.row, t.cols.as_slice()));
-            rows(c, v, p, focus, 300.0, "browse", true);
+            rows(c, v, p, focus, 300.0, "browse", true, strip);
         }
         Some(Scan::Done(_)) => {
             if section == Section::Home && v.accounts.active().is_none() {
@@ -841,20 +971,17 @@ fn draw_browse(c: &C, v: &View) {
         Some(Scan::Failed(e)) => failed(c, e, 320.0),
         _ => widgets::spinner(c, 640.0, 380.0, 22.0, v.now),
     }
-    tools_note(c, v);
+    tools_note(c, v, strip);
 }
 
-/// While CatTube fetches its player (the first start).
-fn tools_note(c: &C, v: &View) {
+/// While CatTube fetches its player (the first start). `strip`: above the
+/// Now playing strip.
+fn tools_note(c: &C, v: &View, strip: bool) {
     if matches!(v.tools, Scan::Busy) && !player::yt_dlp_path(&player::data_home()).is_file() {
         widgets::busy_line(
             c,
             64.0,
-            if v.now_playing.is_some() {
-                610.0
-            } else {
-                690.0
-            },
+            if strip { 610.0 } else { 690.0 },
             tr("Getting the player ready (first start)…"),
             true,
             v.now,
@@ -919,7 +1046,8 @@ fn draw_page(c: &C, v: &View, page: &Scan<Page>, row: usize, cols: &[usize]) {
             if p.shelves.is_empty() {
                 message(c, tr("Nothing here yet"), "");
             } else {
-                rows(c, v, p, Some((row, cols)), 300.0, "page", true);
+                let strip = v.now_playing.is_some();
+                rows(c, v, p, Some((row, cols)), 300.0, "page", true, strip);
             }
         }
         Scan::Failed(e) => failed(c, e, 320.0),
@@ -989,7 +1117,8 @@ fn draw_search(
             Weight::Medium,
         );
         if let Some(p) = results.items().first() {
-            rows(c, v, p, Some((row, cols)), 168.0, "search", true);
+            let strip = v.now_playing.is_some();
+            rows(c, v, p, Some((row, cols)), 168.0, "search", true, strip);
         }
         return;
     }
@@ -1068,7 +1197,8 @@ fn draw_search(
         }
         Scan::Done(p) if p.first().is_some_and(|p| !p.shelves.is_empty()) => {
             let p = &p[0];
-            rows(c, v, p, None, 480.0, "search-peek", false);
+            let strip = v.now_playing.is_some();
+            rows(c, v, p, None, 480.0, "search-peek", false, strip);
             c.text(
                 1216.0,
                 470.0,
@@ -1835,6 +1965,93 @@ mod tests {
         let (size, step, pad, gap) = code_layout(code, 680.0);
         assert!(size < 40.0);
         assert!(16.0 * step + 4.0 * 2.0 * pad + 3.0 * gap <= 680.0 + 0.01);
+    }
+
+    #[test]
+    fn one_way_back_to_the_video_per_screen() {
+        let page = Screen::Page {
+            browse_id: "UCx".into(),
+            page: Scan::Idle,
+            row: 0,
+            cols: Vec::new(),
+        };
+        let menu = Screen::Menu {
+            tile: Tile::default(),
+            details: Scan::Idle,
+            index: 0,
+        };
+        // Home's Browse: the card (so no strip); other tabs: the strip.
+        assert_eq!(
+            resume(Some(&Screen::Browse), Section::Home),
+            Some(Resume::Card)
+        );
+        assert_eq!(resume(None, Section::Home), Some(Resume::Card));
+        let others = [
+            Section::Subscriptions,
+            Section::History,
+            Section::Playlists,
+            Section::Channels,
+        ];
+        for s in others {
+            assert_eq!(
+                resume(Some(&Screen::Browse), s),
+                Some(Resume::Strip),
+                "{s:?}"
+            );
+        }
+        // A channel opened from Home keeps the strip.
+        assert_eq!(resume(Some(&page), Section::Home), Some(Resume::Strip));
+        // The menu itself shows neither (`draw_under` asks for the screen
+        // under it); neither do Settings.
+        assert_eq!(resume(Some(&menu), Section::Home), None);
+        let settings = Screen::Settings {
+            index: 0,
+            groups: true,
+        };
+        assert_eq!(resume(Some(&settings), Section::Home), None);
+    }
+
+    #[test]
+    fn continue_card_title_fits_and_is_translated() {
+        assert_eq!(crate::i18n::arabic("Continue playing"), "متابعة التشغيل");
+        assert_eq!(crate::i18n::arabic("Return to video"), "العودة إلى الفيديو");
+        let ctx = egui::Context::default();
+        theme::setup(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let c: C = Canvas::new(ui, 0);
+                let width = |s: &str| c.text_width(s, 24.0, Weight::Semibold);
+                let long = "A very long video title about cats that keeps going ".repeat(4);
+                let arabic = "قطة لطيفة تلعب بكرة الصوف في الحديقة مع أصدقائها ".repeat(4);
+                let word = "Supercalifragilistic".repeat(8);
+                for title in [long.as_str(), arabic.as_str(), word.as_str()] {
+                    let (l1, l2) = two_lines(&c, title, CARD_TITLE_W, 24.0);
+                    assert!(width(&l1) <= CARD_TITLE_W, "{l1:?}");
+                    assert!(width(&l2) <= CARD_TITLE_W, "{l2:?}");
+                    // Cut short with an ellipsis, never dropped.
+                    let last = if l2.is_empty() { &l1 } else { &l2 };
+                    assert!(last.ends_with('…'), "{last:?}");
+                }
+                let (l1, l2) = two_lines(&c, "Cats", CARD_TITLE_W, 24.0);
+                assert_eq!((l1.as_str(), l2.as_str()), ("Cats", ""));
+                // The hint on the right never reaches the title column, in
+                // either language.
+                for hint in ["Return to video", crate::i18n::arabic("Return to video")] {
+                    let w = c.text_width(hint, 16.0, Weight::Semibold);
+                    assert!(344.0 + CARD_TITLE_W + 24.0 + w <= 1200.0, "{hint}: {w}");
+                }
+                for eyebrow in ["Continue playing", crate::i18n::arabic("Continue playing")] {
+                    assert!(c.text_width(eyebrow, 13.0, Weight::Medium) <= CARD_TITLE_W);
+                }
+            },
+        )
+        .drop_without_applying_deltas();
     }
 
     #[test]

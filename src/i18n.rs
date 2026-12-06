@@ -47,6 +47,11 @@ pub fn tr(text: &str) -> &str {
     if !ARABIC.load(Ordering::Relaxed) {
         return text;
     }
+    arabic(text)
+}
+
+/// The Arabic interface's copy of `text` (itself when there is none).
+pub fn arabic(text: &str) -> &str {
     match text {
         "Home" => "الرئيسية",
         "Subscriptions" => "الاشتراكات",
@@ -104,6 +109,7 @@ pub fn tr(text: &str) -> &str {
         "Update the player" => "تحديث المشغل",
         "Updating…" => "جارٍ التحديث…",
         "Now playing" => "قيد التشغيل الآن",
+        "Continue playing" => "متابعة التشغيل",
         "Return to video" => "العودة إلى الفيديو",
         "Playing" => "قيد التشغيل",
         "Play" => "تشغيل",
