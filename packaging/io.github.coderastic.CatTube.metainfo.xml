@@ -28,6 +28,18 @@
   <url type="bugtracker">https://github.com/coderastic/CatTube/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.5" date="2026-12-09">
+      <description>
+        <ul>
+          <li>Arabic interface, Arabic search keyboard and correct display of Arabic text</li>
+          <li>A Continue playing card at the top of Home returns to the video you were watching</li>
+          <li>Home loads more recommendations as you scroll</li>
+          <li>Playback keeps its place and recovers when a stream cuts out</li>
+          <li>The Up Next card's thumbnail fits the screen</li>
+          <li>The Back button on Bluetooth remotes works in the player</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.4" date="2026-10-27"/>
     <release version="1.0.3" date="2026-10-25"/>
     <release version="1.0.2" date="2026-10-21"/>
