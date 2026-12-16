@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "cattube"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "arabic_reshaper",
  "cattube-core",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "cattube-core"
-version = "1.0.5"
+version = "1.0.6"
 
 [[package]]
 name = "cc"
