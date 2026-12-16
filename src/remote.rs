@@ -30,6 +30,16 @@ fn log(text: &str) {
     eprintln!("cattube-remote: {text}");
 }
 
+fn tv_control(command: &str) -> bool {
+    std::process::Command::new("catostv-ctl")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn casting_allowed(text: &str) -> bool {
     text.lines()
         .filter_map(|line| line.split_once('='))
@@ -160,32 +170,44 @@ fn tv_name() -> String {
 
 /// The kept screen, or a new one from YouTube.
 pub fn screen(config: &Path) -> Result<Screen, String> {
-    // The pairing is the TV's identity to the phone app: only for this user.
+    std::fs::create_dir_all(config).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config.join("remote.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     cattube_core::util::make_private(&screen_path(config));
-    if let Some(s) = std::fs::read_to_string(screen_path(config))
+    let previous = std::fs::read_to_string(screen_path(config))
         .ok()
-        .and_then(|t| Screen::parse(&t))
-    {
-        return Ok(s);
+        .and_then(|t| Screen::parse(&t));
+    if let Some(s) = previous.as_ref().filter(|s| !s.secret.is_empty()) {
+        return Ok(s.clone());
     }
     let (status, body) = request(&lounge::generate_screen_id_url(), None);
-    let id = lounge::parse_screen_id(&body)
+    let (id, secret) = lounge::parse_screen_id(&body)
         .filter(|_| status == 200)
-        .ok_or_else(|| yt::friendly(&format!("{status} {body}")))?;
-    let device = random(16);
-    let s = Screen {
-        id,
-        device_id: format!(
+        .ok_or_else(|| format!("YouTube could not create a TV screen ({status})"))?;
+    let device_id = if let Some(previous) = previous {
+        previous.device_id
+    } else {
+        let device = cattube_core::util::random_hex(16).map_err(|e| e.to_string())?;
+        format!(
             "{}-{}-{}-{}-{}",
             &device[0..8],
             &device[8..12],
             &device[12..16],
             &device[16..20],
             &device[20..32]
-        ),
+        )
+    };
+    let s = Screen {
+        id,
+        secret,
+        device_id,
         name: tv_name(),
     };
-    let _ = std::fs::create_dir_all(config);
     cattube_core::util::write_private(&screen_path(config), &s.to_conf())
         .map_err(|e| e.to_string())?;
     Ok(s)
@@ -319,6 +341,7 @@ struct Player {
     started: Instant,
     /// The phone's volume was given to this player.
     volume_set: bool,
+    reveal_until: Option<Instant>,
 }
 
 struct Remote {
@@ -468,7 +491,13 @@ impl Remote {
                     lounge::now_playing(r.as_ref(), &self.queue),
                 ]);
             }
-            Command::Play => self.mpv(&[Arg::Str("set"), Arg::Str("pause"), Arg::Str("no")]),
+            Command::Play => {
+                if let Some(player) = &mut self.player {
+                    tv_control("prepare-cast");
+                    player.reveal_until = Some(Instant::now() + Duration::from_secs(8));
+                    self.mpv(&[Arg::Str("set"), Arg::Str("pause"), Arg::Str("no")]);
+                }
+            }
             Command::Pause => self.mpv(&[Arg::Str("set"), Arg::Str("pause"), Arg::Str("yes")]),
             Command::Seek(t) => self.mpv(&[Arg::Str("seek"), Arg::Num(t), Arg::Str("absolute")]),
             Command::Stop => self.stop(),
@@ -574,6 +603,7 @@ impl Remote {
         if !casting_enabled() {
             return;
         }
+        tv_control("prepare-cast");
         let child = match yt::start_player(&o, &self.data) {
             Ok(c) => c,
             Err(e) => return log(&e),
@@ -612,6 +642,8 @@ impl Remote {
             conn: None,
             started: Instant::now(),
             volume_set: false,
+            reveal_until: cattube_core::process::find_executable("catostv-ctl")
+                .map(|_| Instant::now() + Duration::from_secs(8)),
         });
         self.cpn = lounge::cpn(random(16).as_bytes());
         let loading = Playing {
@@ -673,6 +705,14 @@ impl Remote {
 
     /// Report the player's state when it changed (or every 15 s).
     fn poll(&mut self) {
+        if let Some(player) = self.player.as_mut()
+            && let Some(until) = player.reveal_until
+            && (Instant::now() >= until
+                || tv_control("show-cast")
+                || yt::raise_window(yt::PLAYER_WINDOW))
+        {
+            player.reveal_until = None;
+        }
         if self.player.is_none() {
             return;
         }

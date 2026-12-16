@@ -30,9 +30,10 @@ pub const APP: &str = "cattube";
 
 /// This TV as a Lounge screen; `id` and `device_id` are kept across runs
 /// so a paired phone finds it again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Screen {
     pub id: String,
+    pub secret: String,
     pub device_id: String,
     pub name: String,
 }
@@ -47,6 +48,9 @@ impl Screen {
         };
         let s = Screen {
             id: get("screen_id")?,
+            secret: get("screen_secret")
+                .filter(|s| is_screen_secret(s))
+                .unwrap_or_default(),
             device_id: get("device_id")?,
             name: get("name").unwrap_or_default(),
         };
@@ -55,9 +59,16 @@ impl Screen {
 
     pub fn to_conf(&self) -> String {
         format!(
-            "# CatTube phone remote: this TV's screen (kept so paired phones find it)\nscreen_id = {}\ndevice_id = {}\nname = {}\n",
-            self.id, self.device_id, self.name
+            "# CatTube phone remote: this TV's screen (kept so paired phones find it)\nscreen_id = {}\nscreen_secret = {}\ndevice_id = {}\nname = {}\n",
+            self.id, self.secret, self.device_id, self.name
         )
+    }
+
+    fn secret_fields(&self) -> [(&'static str, &str); 2] {
+        [
+            ("screenIdSecret", &self.secret),
+            ("enforce_screen_id_secret_validation", "true"),
+        ]
     }
 }
 
@@ -69,6 +80,16 @@ fn is_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+fn is_screen_secret(secret: &str) -> bool {
+    let payload = secret.trim_end_matches('=');
+    !payload.is_empty()
+        && secret.len() <= 512
+        && secret.len() - payload.len() <= 2
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+/".contains(&b))
+}
+
 fn form(fields: &[(&str, &str)]) -> String {
     fields
         .iter()
@@ -78,13 +99,14 @@ fn form(fields: &[(&str, &str)]) -> String {
 }
 
 pub fn generate_screen_id_url() -> String {
-    format!("{BASE}/pairing/generate_screen_id")
+    format!("{BASE}/pairing/generate_screen_id?enable_screen_id_secret_generation=true")
 }
 
-/// `generate_screen_id`'s answer.
-pub fn parse_screen_id(text: &str) -> Option<String> {
-    let id = text.trim();
-    is_token(id).then(|| id.to_string())
+pub fn parse_screen_id(text: &str) -> Option<(String, String)> {
+    let value = parse_json(text)?;
+    let id = value.get("screenId")?.as_str()?;
+    let secret = value.get("screenIdSecret")?.as_str()?;
+    (is_token(id) && is_screen_secret(secret)).then(|| (id.to_string(), secret.to_string()))
 }
 
 pub fn token_url() -> String {
@@ -130,14 +152,17 @@ pub fn pairing_code_url() -> String {
 }
 
 pub fn pairing_code_body(screen: &Screen, token: &str) -> String {
-    form(&[
+    let mut fields = vec![
         ("access_type", "permanent"),
         ("app", APP),
         ("lounge_token", token),
         ("screen_id", &screen.id),
         ("screen_name", &screen.name),
         ("device_id", &screen.device_id),
-    ])
+        ("screenId", &screen.id),
+    ];
+    fields.extend(screen.secret_fields());
+    form(&fields)
 }
 
 /// The 12-digit code for the phone's "Link with TV code".
@@ -162,14 +187,17 @@ pub fn register_code_url() -> String {
 /// A cast (DIAL) brings a pairing code; registering it pairs that phone.
 pub fn register_code_body(screen: &Screen, code: &str) -> Option<String> {
     is_token(code).then(|| {
-        form(&[
+        let mut fields = vec![
             ("access_type", "permanent"),
             ("app", APP),
             ("pairing_code", code),
             ("screen_id", &screen.id),
             ("screen_name", &screen.name),
             ("device_id", &screen.device_id),
-        ])
+            ("screenId", &screen.id),
+        ];
+        fields.extend(screen.secret_fields());
+        form(&fields)
     })
 }
 
@@ -285,7 +313,7 @@ impl Bind {
     }
 
     fn common(&self, screen: &Screen, zx: &str) -> Vec<(&'static str, String)> {
-        vec![
+        let mut fields = vec![
             ("device", "LOUNGE_SCREEN".into()),
             ("id", screen.device_id.clone()),
             ("obfuscatedGaiaId", String::new()),
@@ -300,7 +328,13 @@ impl Bind {
             ("v", "2".into()),
             ("zx", zx.into()),
             ("t", "1".into()),
-        ]
+        ];
+        fields.extend(
+            screen
+                .secret_fields()
+                .map(|(key, value)| (key, value.into())),
+        );
+        fields
     }
 
     fn url(params: Vec<(&'static str, String)>) -> String {
@@ -665,6 +699,7 @@ mod tests {
     fn screen() -> Screen {
         Screen {
             id: "abc123".into(),
+            secret: "secret123=".into(),
             device_id: "da211247-63f0-4e52-8c34-95370ba7507a".into(),
             name: "Living room TV".into(),
         }
@@ -673,8 +708,12 @@ mod tests {
     #[test]
     fn screen_conf_round_trip() {
         let s = screen();
-        assert_eq!(Screen::parse(&s.to_conf()), Some(s));
-        assert_eq!(Screen::parse("screen_id = a b\ndevice_id = x\n"), None);
+        assert!(Screen::parse(&s.to_conf()) == Some(s));
+        assert!(Screen::parse("screen_id = a b\ndevice_id = x\n").is_none());
+        assert_eq!(
+            parse_screen_id(r#"{"screenId":"abc123","screenIdSecret":"secret123="}"#),
+            Some(("abc123".into(), "secret123=".into()))
+        );
     }
 
     #[test]

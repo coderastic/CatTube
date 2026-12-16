@@ -34,7 +34,8 @@ work when your screen and graphics can take them.
 - **Your phone as a remote.** In the YouTube app on your phone go to
   Settings, Watch on TV, Link with TV code, and type the code from
   CatTube's Settings. The phone then picks what plays, and play, pause,
-  seeking, volume and next stay in step on both.
+  seeking, volume and next stay in step on both. If you linked by TV code
+  before YouTube started requiring a screen secret, link once with a new code.
 - **History** lists what you watched, and CatTube remembers where you
   stopped in every video.
 - **A mouse works too.** Point at something to pick it, click to open it.
