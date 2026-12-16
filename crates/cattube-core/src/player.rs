@@ -273,7 +273,6 @@ pub fn mpv_argv(
         "cattube_osd-position_dir={}",
         data.join("positions").display()
     ));
-    v.push(format!("--script-opts={}", opts.join(",")));
     v.push(format!(
         "--ytdl-format={}",
         format_string(o.max_height, o.codec, o.hdr)
@@ -289,15 +288,12 @@ pub fn mpv_argv(
         .take(16)
         .collect();
     if !langs.is_empty() {
-        // The language and its regional forms (en-GB), not YouTube's
-        // machine translations into it (en-de, "English from German").
-        // yt-dlp ignores case, so the region part is matched with (?-i).
-        raw.push(format!(
-            "sub-langs=\"{langs},{langs}-(?-i:[A-Z]).*,{langs}-orig\""
-        ));
-        raw.push("write-subs=".into());
-        raw.push("write-auto-subs=".into());
+        opts.push(format!("cattube_osd-auto_sub={langs}"));
+        v.push(format!("--slang={langs}"));
     }
+    raw.push("sub-langs=all".into());
+    raw.push("write-subs=".into());
+    v.push(format!("--script-opts={}", opts.join(",")));
     if !raw.is_empty() {
         v.push(format!("--ytdl-raw-options={}", raw.join(",")));
     }
@@ -573,8 +569,10 @@ mod tests {
         assert!(v.contains(&"--idle=yes".to_string()));
         assert!(v.contains(&"--speed=1.5".to_string()));
         assert!(v.contains(&"--force-media-title=Spring".to_string()));
-        assert!(v.contains(&"--script-opts=ytdl_hook-ytdl_path=/d/yt-dlp,ytdl_hook-try_ytdl_first=yes,cattube_osd-accent=7c6cf0,cattube_osd-position_dir=/d/positions".to_string()));
-        assert!(v.contains(&"--ytdl-raw-options=js-runtimes=deno:/d/deno,sub-langs=\"en,en-(?-i:[A-Z]).*,en-orig\",write-subs=,write-auto-subs=".to_string()));
+        assert!(v.contains(&"--script-opts=ytdl_hook-ytdl_path=/d/yt-dlp,ytdl_hook-try_ytdl_first=yes,cattube_osd-accent=7c6cf0,cattube_osd-position_dir=/d/positions,cattube_osd-auto_sub=en".to_string()));
+        assert!(v.contains(
+            &"--ytdl-raw-options=js-runtimes=deno:/d/deno,sub-langs=all,write-subs=".to_string()
+        ));
         assert!(v.contains(&"--sid=no".to_string()));
         assert!(v.contains(&"--demuxer-max-bytes=256MiB".to_string()));
         assert!(v.contains(&"--input-ipc-server=/run/s.sock".to_string()));
@@ -592,7 +590,7 @@ mod tests {
             None,
         );
         assert!(!v2.iter().any(|a| a.starts_with("--start")));
-        assert!(!v2.iter().any(|a| a.starts_with("--ytdl-raw-options")));
+        assert!(v2.contains(&"--ytdl-raw-options=sub-langs=all,write-subs=".to_string()));
     }
 
     #[test]

@@ -42,8 +42,72 @@ local options = require "mp.options"
 local assdraw = require "mp.assdraw"
 local utils = require "mp.utils"
 
-local opts = { accent = "7c6cf0", subs = "", hide = "no", position_dir = "" }
+local opts = { accent = "7c6cf0", subs = "", hide = "no", position_dir = "", auto_sub = "" }
 options.read_options(opts, "cattube_osd")
+
+local function timestamp(ms)
+    return string.format("%02d:%02d:%02d.%03d", math.floor(ms / 3600000),
+        math.floor(ms / 60000) % 60, math.floor(ms / 1000) % 60, math.floor(ms) % 1000)
+end
+
+-- Use sequential cues. YouTube's positioned WebVTT can keep an older
+-- caption in one row while replacing the other row.
+local function caption_cues(json)
+    local cues = {}
+    for _, event in ipairs(json.events or {}) do
+        local text = {}
+        for _, segment in ipairs(event.segs or {}) do
+            if type(segment.utf8) == "string" then text[#text + 1] = segment.utf8 end
+        end
+        local line = table.concat(text):gsub("%s+", " "):match("^%s*(.-)%s*$")
+        local start, duration = event.tStartMs, event.dDurationMs
+        if line ~= "" and type(start) == "number" and start >= 0
+                and type(duration) == "number" and duration > 0 then
+            local prev = cues[#cues]
+            if prev and prev.start == start then
+                prev.text = prev.text .. " " .. line
+                prev.finish = math.max(prev.finish, start + duration)
+            elseif not prev or start > prev.start then
+                cues[#cues + 1] = { start = start, finish = start + duration, text = line }
+            end
+        end
+    end
+    local vtt = { "WEBVTT", "" }
+    for i, cue in ipairs(cues) do
+        local finish = cues[i + 1] and math.min(cue.finish, cues[i + 1].start) or cue.finish
+        local text = cue.text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        vtt[#vtt + 1] = timestamp(cue.start) .. " --> " .. timestamp(finish)
+        vtt[#vtt + 1] = text
+        vtt[#vtt + 1] = ""
+    end
+    if #cues > 0 then return table.concat(vtt, "\n") .. "\n" end
+end
+
+local function add_auto_caption()
+    local lang = opts.auto_sub
+    if lang == "" then return end
+    local extraction = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
+    local info = extraction and extraction.stdout and utils.parse_json(extraction.stdout)
+    local automatic = info and info.automatic_captions
+    if not automatic then return end
+    local formats = automatic[lang .. "-orig"] or automatic[lang] or {}
+    for _, track in ipairs(formats) do
+        if track.ext == "json3" and type(track.url) == "string" then
+            mp.command_native_async({name = "subprocess", playback_only = true,
+                args = {"curl", "-fsS", "--max-time", "12", "--", track.url},
+                capture_stdout = true, capture_size = 8 * 1024 * 1024}, function(ok, result)
+                if not ok or result.status ~= 0 then return end
+                local json = utils.parse_json(result.stdout or "")
+                local vtt = json and caption_cues(json)
+                if vtt then
+                    local title = (track.name or lang):gsub(" %(Original%)$", "") .. " (auto-generated)"
+                    mp.commandv("sub-add", "memory://" .. vtt, "auto", title, lang)
+                end
+            end)
+            return
+        end
+    end
+end
 
 -- The player owns its last position. Watcher/network delays cannot lose it.
 local current_video = ""
@@ -1338,6 +1402,7 @@ mp.register_script_message("cattube-video", function(id)
 end)
 mp.register_event("file-loaded", function()
     if related then related_close() end
+    add_auto_caption()
 end)
 
 local function related_key(key)
